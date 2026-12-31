@@ -1,0 +1,167 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const { notifyAwaitingApproval, parseInputs, MARKER_PREFIX } = require('../notify.js');
+
+const PAGE_SIZE = 100;
+
+// In-memory stand-in for the octokit client that actions/github-script provides.
+// `paginate` returns every item; calling an endpoint directly returns only the first page,
+// like the real API, so a caller that forgets to paginate sees truncated data.
+function fakeGitHub({ pulls = [], runs = [], comments = {} } = {}) {
+  const created = [];
+  // `items(params)` returns every item; `shape(page)` wraps one page the way the API does.
+  const endpoint = (items, shape = (page) => page) => {
+    const fn = async (params) => ({ data: shape(items(params).slice(0, PAGE_SIZE)) });
+    fn.all = items;
+    return fn;
+  };
+  const github = {
+    paginate: async (fn, params) => fn.all(params),
+    rest: {
+      pulls: {
+        list: endpoint((params) => {
+          assert.equal(params.state, 'open');
+          return pulls;
+        }),
+      },
+      actions: {
+        listWorkflowRunsForRepo: endpoint(
+          (params) => {
+            assert.equal(params.status, 'action_required');
+            return runs;
+          },
+          (page) => ({ total_count: runs.length, workflow_runs: page })
+        ),
+      },
+      issues: {
+        listComments: endpoint(({ issue_number }) => comments[issue_number] ?? []),
+        createComment: async (params) => {
+          created.push(params);
+          return { data: {} };
+        },
+      },
+    },
+  };
+  return { github, created };
+}
+
+function fakeCore() {
+  const logs = [];
+  return { logs, info: (m) => logs.push(m) };
+}
+
+const pr = (number, sha) => ({ number, head: { sha } });
+const run = (id, sha, name = `workflow-${id}`) => ({
+  id,
+  name,
+  head_sha: sha,
+  html_url: `https://github.com/o/r/actions/runs/${id}`,
+});
+const SHA_A = 'a'.repeat(40);
+const SHA_B = 'b'.repeat(40);
+const SHA_OLD = 'c'.repeat(40);
+
+async function invoke(state, { dryRun = false } = {}) {
+  const { github, created } = fakeGitHub(state);
+  const core = fakeCore();
+  await notifyAwaitingApproval({ github, core }, { owner: 'o', repo: 'r', dryRun });
+  return { created, logs: core.logs };
+}
+
+test('posts nothing when there are no open PRs', async () => {
+  const { created } = await invoke({ pulls: [], runs: [run(1, SHA_A)] });
+  assert.deepEqual(created, []);
+});
+
+test('posts nothing when no runs await approval', async () => {
+  const { created } = await invoke({ pulls: [pr(7, SHA_A)], runs: [] });
+  assert.deepEqual(created, []);
+});
+
+test('ignores runs for closed PRs and superseded commits', async () => {
+  const { created } = await invoke({ pulls: [pr(7, SHA_A)], runs: [run(1, SHA_OLD)] });
+  assert.deepEqual(created, []);
+});
+
+test('posts one comment per PR listing every awaiting run, tagged with the head SHA', async () => {
+  const { created } = await invoke({
+    pulls: [pr(7, SHA_A)],
+    runs: [run(1, SHA_A, 'CI'), run(2, SHA_A, 'Format')],
+  });
+  assert.equal(created.length, 1);
+  const [comment] = created;
+  assert.equal(comment.owner, 'o');
+  assert.equal(comment.repo, 'r');
+  assert.equal(comment.issue_number, 7);
+  assert.match(comment.body, /`aaaaaaa`/);
+  assert.ok(comment.body.includes('- [CI](https://github.com/o/r/actions/runs/1)'));
+  assert.ok(comment.body.includes('- [Format](https://github.com/o/r/actions/runs/2)'));
+  assert.ok(comment.body.includes(`${MARKER_PREFIX}${SHA_A} -->`));
+});
+
+test('does not notify the same PR twice for the same head SHA', async () => {
+  const { created } = await invoke({
+    pulls: [pr(7, SHA_A)],
+    runs: [run(1, SHA_A)],
+    comments: { 7: [{ body: 'hello' }, { body: `old notice\n${MARKER_PREFIX}${SHA_A} -->` }] },
+  });
+  assert.deepEqual(created, []);
+});
+
+test('notifies again after a new push needs approval', async () => {
+  const { created } = await invoke({
+    pulls: [pr(7, SHA_B)],
+    runs: [run(1, SHA_A), run(2, SHA_B)],
+    comments: { 7: [{ body: `${MARKER_PREFIX}${SHA_A} -->` }] },
+  });
+  assert.equal(created.length, 1);
+  assert.ok(created[0].body.includes(`${MARKER_PREFIX}${SHA_B} -->`));
+  assert.ok(!created[0].body.includes('/runs/1)'));
+});
+
+test('notifies every open PR that shares an awaiting head SHA', async () => {
+  const { created } = await invoke({ pulls: [pr(7, SHA_A), pr(8, SHA_A)], runs: [run(1, SHA_A)] });
+  assert.deepEqual(
+    created.map((c) => c.issue_number),
+    [7, 8]
+  );
+});
+
+test('finds awaiting runs beyond the first page of results', async () => {
+  // 100 stale runs fill the first page; the run for the open PR is on the second.
+  const stale = Array.from({ length: PAGE_SIZE }, (_, i) => run(i + 1, SHA_OLD));
+  const { created } = await invoke({ pulls: [pr(7, SHA_A)], runs: [...stale, run(500, SHA_A)] });
+  assert.equal(created.length, 1);
+  assert.equal(created[0].issue_number, 7);
+});
+
+test('dry run logs the comment it would post and posts nothing', async () => {
+  const { created, logs } = await invoke({ pulls: [pr(7, SHA_A)], runs: [run(1, SHA_A)] }, { dryRun: true });
+  assert.deepEqual(created, []);
+  assert.ok(logs.some((l) => l.startsWith('[DRY RUN]') && l.includes('o/r#7')));
+});
+
+test('parseInputs accepts owner/repo and boolean dry-run strings', () => {
+  assert.deepEqual(parseInputs({ repository: 'moveit/moveit2', dryRun: 'false' }), {
+    owner: 'moveit',
+    repo: 'moveit2',
+    dryRun: false,
+  });
+  assert.equal(parseInputs({ repository: 'o/r', dryRun: 'true' }).dryRun, true);
+  assert.equal(parseInputs({ repository: 'o/r', dryRun: ' TRUE ' }).dryRun, true);
+});
+
+test('parseInputs rejects malformed repository values', () => {
+  for (const repository of ['', 'moveit', 'moveit/', '/moveit2', 'a/b/c', 'o/r; rm -rf /']) {
+    assert.throws(() => parseInputs({ repository, dryRun: 'false' }), /repository/, repository);
+  }
+});
+
+test('parseInputs rejects dry-run values that are not true or false', () => {
+  for (const dryRun of ['', 'yes', '1', 'flase']) {
+    assert.throws(() => parseInputs({ repository: 'o/r', dryRun }), /dry-run/, dryRun);
+  }
+});
