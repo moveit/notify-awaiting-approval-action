@@ -6,12 +6,16 @@ const assert = require('node:assert/strict');
 const { notifyAwaitingApproval, parseInputs, MARKER_PREFIX } = require('../notify.js');
 
 const PAGE_SIZE = 100;
+// GitHub returns at most this many workflow runs for a filtered search, even with pagination.
+const SEARCH_CAP = 1000;
 
 // In-memory stand-in for the octokit client that actions/github-script provides.
 // `paginate` returns every item; calling an endpoint directly returns only the first page,
 // like the real API, so a caller that forgets to paginate sees truncated data.
-function fakeGitHub({ pulls = [], runs = [], comments = {} } = {}) {
+// `commentErrors` maps a PR number to the error that creating a comment on it rejects with.
+function fakeGitHub({ pulls = [], runs = [], comments = {}, commentErrors = {} } = {}) {
   const created = [];
+  const attempted = [];
   // `items(params)` returns every item; `shape(page)` wraps one page the way the API does.
   const endpoint = (items, shape = (page) => page) => {
     const fn = async (params) => ({ data: shape(items(params).slice(0, PAGE_SIZE)) });
@@ -31,7 +35,8 @@ function fakeGitHub({ pulls = [], runs = [], comments = {} } = {}) {
         listWorkflowRunsForRepo: endpoint(
           (params) => {
             assert.equal(params.status, 'action_required');
-            return runs;
+            const matching = params.head_sha ? runs.filter((r) => r.head_sha === params.head_sha) : runs;
+            return matching.slice(0, SEARCH_CAP);
           },
           (page) => ({ total_count: runs.length, workflow_runs: page })
         ),
@@ -39,18 +44,27 @@ function fakeGitHub({ pulls = [], runs = [], comments = {} } = {}) {
       issues: {
         listComments: endpoint(({ issue_number }) => comments[issue_number] ?? []),
         createComment: async (params) => {
+          attempted.push(params.issue_number);
+          if (commentErrors[params.issue_number]) {
+            throw commentErrors[params.issue_number];
+          }
           created.push(params);
           return { data: {} };
         },
       },
     },
   };
-  return { github, created };
+  return { github, created, attempted };
 }
 
 function fakeCore() {
   const logs = [];
-  return { logs, info: (m) => logs.push(m) };
+  return { logs, info: (m) => logs.push(m), error: (m) => logs.push(`ERROR ${m}`) };
+}
+
+// Mimics an octokit RequestError.
+function httpError(status, headers = {}) {
+  return Object.assign(new Error(`HTTP ${status}`), { status, response: { headers } });
 }
 
 const pr = (number, sha) => ({ number, head: { sha } });
@@ -136,6 +150,57 @@ test('finds awaiting runs beyond the first page of results', async () => {
   const { created } = await invoke({ pulls: [pr(7, SHA_A)], runs: [...stale, run(500, SHA_A)] });
   assert.equal(created.length, 1);
   assert.equal(created[0].issue_number, 7);
+});
+
+test('finds awaiting runs for open PRs when the run search hits the result cap', async () => {
+  // Stale runs fill the capped search, so the run for the open PR is only found by head SHA.
+  const stale = Array.from({ length: SEARCH_CAP }, (_, i) => run(i + 1, SHA_OLD));
+  const { created } = await invoke({
+    pulls: [pr(7, SHA_A), pr(8, SHA_B)],
+    runs: [...stale, run(5000, SHA_A, 'CI')],
+  });
+  assert.deepEqual(
+    created.map((c) => c.issue_number),
+    [7]
+  );
+  assert.ok(created[0].body.includes('- [CI](https://github.com/o/r/actions/runs/5000)'));
+});
+
+test('keeps notifying other PRs when one comment is rejected, then fails naming that PR', async () => {
+  const { github, created } = fakeGitHub({
+    pulls: [pr(7, SHA_A), pr(8, SHA_B)],
+    runs: [run(1, SHA_A), run(2, SHA_B)],
+    commentErrors: { 7: httpError(403) },
+  });
+  const core = fakeCore();
+  await assert.rejects(
+    notifyAwaitingApproval({ github, core }, { owner: 'o', repo: 'r', dryRun: false }),
+    (err) => {
+      assert.match(err.message, /o\/r#7/);
+      assert.doesNotMatch(err.message, /#8/);
+      return true;
+    }
+  );
+  assert.deepEqual(
+    created.map((c) => c.issue_number),
+    [8]
+  );
+  assert.ok(core.logs.some((l) => l.startsWith('ERROR') && l.includes('o/r#7')));
+});
+
+test('stops at once on a rate-limit error instead of sending more requests', async () => {
+  for (const error of [httpError(429), httpError(403, { 'x-ratelimit-remaining': '0' }), httpError(403, { 'retry-after': '60' })]) {
+    const { github, attempted } = fakeGitHub({
+      pulls: [pr(7, SHA_A), pr(8, SHA_B)],
+      runs: [run(1, SHA_A), run(2, SHA_B)],
+      commentErrors: { 7: error },
+    });
+    await assert.rejects(
+      notifyAwaitingApproval({ github, core: fakeCore() }, { owner: 'o', repo: 'r', dryRun: false }),
+      (err) => err === error
+    );
+    assert.deepEqual(attempted, [7]);
+  }
 });
 
 test('dry run logs the comment it would post and posts nothing', async () => {
