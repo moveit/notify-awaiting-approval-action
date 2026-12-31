@@ -35,3 +35,4 @@ jobs:
         with:
           repository: ${{ matrix.repository }}
           dry-run: "true"
+          mentions: maintainer-one, maintainer-two

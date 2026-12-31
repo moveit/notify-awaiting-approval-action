@@ -7,7 +7,25 @@ const MARKER_PREFIX = '<!-- awaiting-ci-approval: ';
 // GitHub owner and repository names: letters, digits, '_', '.', or '-'.
 const REPOSITORY_PATTERN = /^([\w.-]+)\/([\w.-]+)$/;
 
-function parseInputs({ repository, dryRun }) {
+// GitHub usernames: up to 39 letters, digits, or hyphens, not starting with a hyphen.
+// Team mentions (org/team) are rejected on purpose: whether a team mention posted with
+// GITHUB_TOKEN notifies the team is unverified, and a mention that notifies nobody is a silent failure.
+const USERNAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/;
+
+function parseMentions(mentions) {
+  return (mentions ?? '')
+    .split(/[\s,]+/)
+    .filter(Boolean)
+    .map((token) => {
+      const username = token.startsWith('@') ? token.slice(1) : token;
+      if (!USERNAME_PATTERN.test(username)) {
+        throw new Error(`Invalid mentions entry: "${token}". Expected a GitHub username such as "@octocat".`);
+      }
+      return username;
+    });
+}
+
+function parseInputs({ repository, dryRun, mentions }) {
   const match = REPOSITORY_PATTERN.exec((repository ?? '').trim());
   if (!match) {
     throw new Error(`Invalid repository input: "${repository}". Expected "owner/repo".`);
@@ -16,10 +34,10 @@ function parseInputs({ repository, dryRun }) {
   if (flag !== 'true' && flag !== 'false') {
     throw new Error(`Invalid dry-run input: "${dryRun}". Expected "true" or "false".`);
   }
-  return { owner: match[1], repo: match[2], dryRun: flag === 'true' };
+  return { owner: match[1], repo: match[2], dryRun: flag === 'true', mentions: parseMentions(mentions) };
 }
 
-async function notifyAwaitingApproval({ github, core }, { owner, repo, dryRun }) {
+async function notifyAwaitingApproval({ github, core }, { owner, repo, dryRun, mentions = [] }) {
   // 1. Index open PRs by head SHA. Several PRs can share a head commit.
   const openPRs = await github.paginate(github.rest.pulls.list, {
     owner,
@@ -77,25 +95,21 @@ async function notifyAwaitingApproval({ github, core }, { owner, repo, dryRun })
       continue;
     }
 
-    const runLinks = runs.map((r) => `- [${r.name}](${r.html_url})`).join('\n');
+    const body = [
+      `⏳ One or more CI workflows are awaiting maintainer approval for commit \`${pr.head.sha.slice(0, 7)}\`:`,
+      '',
+      ...runs.map((r) => `- [${r.name}](${r.html_url})`),
+      '',
+      'A maintainer can review the diff and click **Approve and run** on the PR Checks / Conversation tab.',
+      ...(mentions.length > 0 ? [`cc ${mentions.map((m) => `@${m}`).join(' ')}`] : []),
+      marker,
+    ].join('\n');
     if (dryRun) {
-      core.info(`[DRY RUN] Would comment on ${owner}/${repo}#${pr.number} for ${pr.head.sha}:\n${runLinks}`);
+      core.info(`[DRY RUN] Would comment on ${owner}/${repo}#${pr.number} for ${pr.head.sha}:\n${body}`);
       continue;
     }
 
-    await github.rest.issues.createComment({
-      owner,
-      repo,
-      issue_number: pr.number,
-      body: [
-        `⏳ One or more CI workflows are awaiting maintainer approval for commit \`${pr.head.sha.slice(0, 7)}\`:`,
-        '',
-        runLinks,
-        '',
-        'A maintainer can review the diff and click **Approve and run** on the PR Checks / Conversation tab.',
-        marker,
-      ].join('\n'),
-    });
+    await github.rest.issues.createComment({ owner, repo, issue_number: pr.number, body });
     core.info(`Notified ${owner}/${repo}#${pr.number} (${runs.length} run(s)).`);
   }
 }

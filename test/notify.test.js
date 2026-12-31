@@ -64,10 +64,10 @@ const SHA_A = 'a'.repeat(40);
 const SHA_B = 'b'.repeat(40);
 const SHA_OLD = 'c'.repeat(40);
 
-async function invoke(state, { dryRun = false } = {}) {
+async function invoke(state, { dryRun = false, mentions } = {}) {
   const { github, created } = fakeGitHub(state);
   const core = fakeCore();
-  await notifyAwaitingApproval({ github, core }, { owner: 'o', repo: 'r', dryRun });
+  await notifyAwaitingApproval({ github, core }, { owner: 'o', repo: 'r', dryRun, mentions });
   return { created, logs: core.logs };
 }
 
@@ -144,11 +144,50 @@ test('dry run logs the comment it would post and posts nothing', async () => {
   assert.ok(logs.some((l) => l.startsWith('[DRY RUN]') && l.includes('o/r#7')));
 });
 
+test('lists every mentioned user on one cc line just before the marker', async () => {
+  const { created } = await invoke(
+    { pulls: [pr(7, SHA_A), pr(8, SHA_B)], runs: [run(1, SHA_A), run(2, SHA_B)] },
+    { mentions: ['alice', 'bob-2'] }
+  );
+  assert.equal(created.length, 2);
+  for (const { body } of created) {
+    const lines = body.split('\n');
+    assert.equal(lines.at(-2), 'cc @alice @bob-2');
+    assert.ok(lines.at(-1).startsWith(MARKER_PREFIX));
+  }
+});
+
+test('adds no cc line when no users are listed', async () => {
+  for (const mentions of [undefined, []]) {
+    const { created } = await invoke({ pulls: [pr(7, SHA_A)], runs: [run(1, SHA_A)] }, { mentions });
+    assert.ok(!created[0].body.includes('@'), created[0].body);
+    assert.ok(!created[0].body.includes('cc '), created[0].body);
+  }
+});
+
+test('mentions nobody when the PR was already notified for its head SHA', async () => {
+  const { created } = await invoke(
+    { pulls: [pr(7, SHA_A)], runs: [run(1, SHA_A)], comments: { 7: [{ body: `${MARKER_PREFIX}${SHA_A} -->` }] } },
+    { mentions: ['alice'] }
+  );
+  assert.deepEqual(created, []);
+});
+
+test('dry run logs the cc line it would post', async () => {
+  const { created, logs } = await invoke(
+    { pulls: [pr(7, SHA_A)], runs: [run(1, SHA_A)] },
+    { dryRun: true, mentions: ['alice'] }
+  );
+  assert.deepEqual(created, []);
+  assert.ok(logs.some((l) => l.startsWith('[DRY RUN]') && l.includes('cc @alice')));
+});
+
 test('parseInputs accepts owner/repo and boolean dry-run strings', () => {
   assert.deepEqual(parseInputs({ repository: 'moveit/moveit2', dryRun: 'false' }), {
     owner: 'moveit',
     repo: 'moveit2',
     dryRun: false,
+    mentions: [],
   });
   assert.equal(parseInputs({ repository: 'o/r', dryRun: 'true' }).dryRun, true);
   assert.equal(parseInputs({ repository: 'o/r', dryRun: ' TRUE ' }).dryRun, true);
@@ -163,5 +202,25 @@ test('parseInputs rejects malformed repository values', () => {
 test('parseInputs rejects dry-run values that are not true or false', () => {
   for (const dryRun of ['', 'yes', '1', 'flase']) {
     assert.throws(() => parseInputs({ repository: 'o/r', dryRun }), /dry-run/, dryRun);
+  }
+});
+
+test('parseInputs splits mentions on commas and whitespace, with or without a leading @', () => {
+  const parse = (mentions) => parseInputs({ repository: 'o/r', dryRun: 'false', mentions }).mentions;
+  assert.deepEqual(parse(undefined), []);
+  assert.deepEqual(parse(''), []);
+  assert.deepEqual(parse('  \n '), []);
+  assert.deepEqual(parse('alice'), ['alice']);
+  assert.deepEqual(parse('@alice, bob\n  @Carol-9 ,,dave'), ['alice', 'bob', 'Carol-9', 'dave']);
+  assert.deepEqual(parse('a'.repeat(39)), ['a'.repeat(39)]);
+});
+
+test('parseInputs rejects mentions that are not GitHub usernames', () => {
+  for (const mentions of ['@', '-alice', 'moveit/maintainers', '@moveit/maintainers', 'al!ce', 'a'.repeat(40), 'alice @']) {
+    assert.throws(
+      () => parseInputs({ repository: 'o/r', dryRun: 'false', mentions }),
+      /mentions/,
+      mentions
+    );
   }
 });

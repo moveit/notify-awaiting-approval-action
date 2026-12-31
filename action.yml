@@ -12,6 +12,12 @@ inputs:
     description: "If 'true', log the comments that would be posted instead of posting them"
     required: false
     default: "false"
+  mentions:
+    description: >-
+      GitHub usernames to @mention in each new notice, separated by commas, spaces, or newlines
+      (leading @ optional). Team mentions are not supported. (default: none)
+    required: false
+    default: ""
   token:
     description: >-
       Token used to read pull requests and workflow runs and to post comments (default: GITHUB_TOKEN).
@@ -27,10 +33,15 @@ runs:
         NAA_ACTION_PATH: ${{ github.action_path }}
         NAA_REPOSITORY: ${{ inputs.repository }}
         NAA_DRY_RUN: ${{ inputs.dry-run }}
+        NAA_MENTIONS: ${{ inputs.mentions }}
       with:
         github-token: ${{ inputs.token }}
         script: |
           const path = require('path');
           const { notifyAwaitingApproval, parseInputs } = require(path.join(process.env.NAA_ACTION_PATH, 'notify.js'));
-          const inputs = parseInputs({ repository: process.env.NAA_REPOSITORY, dryRun: process.env.NAA_DRY_RUN });
+          const inputs = parseInputs({
+            repository: process.env.NAA_REPOSITORY,
+            dryRun: process.env.NAA_DRY_RUN,
+            mentions: process.env.NAA_MENTIONS,
+          });
           await notifyAwaitingApproval({ github, core }, inputs);
