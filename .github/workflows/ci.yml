@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          # Match the runtime of actions/github-script@v9
+          node-version: 24
+      - run: node --test
+
+  # Run the action end to end in dry-run mode, which only reads from the API.
+  dry-run:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        repository: ["${{ github.repository }}", moveit/moveit2]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./
+        with:
+          repository: ${{ matrix.repository }}
+          dry-run: "true"
+          mentions: maintainer-one, maintainer-two

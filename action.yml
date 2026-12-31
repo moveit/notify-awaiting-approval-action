@@ -1,0 +1,47 @@
+name: Notify Workflows Awaiting Approval
+description: Comment on open pull requests whose workflow runs are waiting for a maintainer to approve them.
+branding:
+  icon: bell
+  color: orange
+inputs:
+  repository:
+    description: "Repository to check, as owner/repo (default: the repository running the workflow)"
+    required: false
+    default: ${{ github.repository }}
+  dry-run:
+    description: "If 'true', log the comments that would be posted instead of posting them"
+    required: false
+    default: "false"
+  mentions:
+    description: >-
+      GitHub usernames to @mention in each new notice, separated by commas, spaces, or newlines
+      (leading @ optional). Team mentions are not supported. (default: none)
+    required: false
+    default: ""
+  token:
+    description: >-
+      Token used to read pull requests and workflow runs and to post comments (default: GITHUB_TOKEN).
+      GITHUB_TOKEN can only comment on the repository running the workflow, so checking another
+      repository needs a GitHub App or personal access token, unless dry-run is 'true'.
+    required: false
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/github-script@v9
+      env:
+        NAA_ACTION_PATH: ${{ github.action_path }}
+        NAA_REPOSITORY: ${{ inputs.repository }}
+        NAA_DRY_RUN: ${{ inputs.dry-run }}
+        NAA_MENTIONS: ${{ inputs.mentions }}
+      with:
+        github-token: ${{ inputs.token }}
+        script: |
+          const path = require('path');
+          const { notifyAwaitingApproval, parseInputs } = require(path.join(process.env.NAA_ACTION_PATH, 'notify.js'));
+          const inputs = parseInputs({
+            repository: process.env.NAA_REPOSITORY,
+            dryRun: process.env.NAA_DRY_RUN,
+            mentions: process.env.NAA_MENTIONS,
+          });
+          await notifyAwaitingApproval({ github, core }, inputs);
